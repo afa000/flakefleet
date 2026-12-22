@@ -77,7 +77,7 @@ func Run(ctx context.Context, docker Docker, cfg Config) (Result, error) {
 }
 
 func run(ctx context.Context, docker Docker, cfg Config) Result {
-	create := []string{"create", "--network", "none", "--memory", "1g", "--cpus", "1", "--pids-limit", "512", cfg.Image}
+	create := []string{"create", "--label", "flakefleet", "--network", "none", "--memory", "1g", "--cpus", "1", "--pids-limit", "512", cfg.Image}
 	out, err := docker(ctx, append(create, cfg.Command...)...)
 	if err != nil {
 		return systemError(err)

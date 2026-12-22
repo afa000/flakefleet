@@ -1,0 +1,32 @@
+# PostgreSQL and RabbitMQ for local development. Both listen only on this
+# computer, so the simple passwords are not exposed to the network.
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: flakefleet
+      POSTGRES_PASSWORD: flakefleet
+    ports: ["127.0.0.1:5433:5432"]
+    volumes: ["postgres:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "flakefleet", "-h", "127.0.0.1"]
+      interval: 2s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:4.4-management-alpine
+    hostname: rabbitmq # RabbitMQ stores its data under its hostname
+    environment:
+      RABBITMQ_DEFAULT_USER: flakefleet
+      RABBITMQ_DEFAULT_PASS: flakefleet
+    ports: ["127.0.0.1:5673:5672", "127.0.0.1:15672:15672"]
+    volumes: ["rabbitmq:/var/lib/rabbitmq"]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+volumes:
+  postgres:
+  rabbitmq:
