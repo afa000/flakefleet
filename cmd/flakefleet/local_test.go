@@ -54,7 +54,7 @@ func TestExitCodesAndCounts(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var out bytes.Buffer
-			code := run(t.Context(), dockerWithReports(c.reports...), []string{"-image", "x", "-runs", c.runs}, &out, io.Discard)
+			code := runLocal(t.Context(), dockerWithReports(c.reports...), []string{"-image", "x", "-runs", c.runs}, &out, io.Discard)
 			if code != c.code {
 				t.Errorf("exit code %d, want %d", code, c.code)
 			}
@@ -67,7 +67,7 @@ func TestExitCodesAndCounts(t *testing.T) {
 
 func TestRejectsBadUsage(t *testing.T) {
 	for _, args := range [][]string{{}, {"-image", "x", "-runs", "0"}, {"-nope"}} {
-		if code := run(t.Context(), dockerWithReports(), args, io.Discard, io.Discard); code != exitError {
+		if code := runLocal(t.Context(), dockerWithReports(), args, io.Discard, io.Discard); code != exitError {
 			t.Errorf("%v: exit code %d, want %d", args, code, exitError)
 		}
 	}

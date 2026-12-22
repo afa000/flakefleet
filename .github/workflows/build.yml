@@ -17,8 +17,11 @@ jobs:
           go-version-file: go.mod
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
+      - run: docker compose up -d --wait
       - run: go test -race ./...
+        env:
+          FLAKEFLEET_INTEGRATION: 1
       - name: Run a clean suite in Docker
         run: |
           docker build -t flakefleet-sample sample
-          go run ./cmd/flakefleet -image flakefleet-sample -runs 3 -- pytest -q -k stable --junitxml=/tmp/report.xml
+          go run ./cmd/flakefleet run -image flakefleet-sample -runs 3 -- pytest -q -k stable --junitxml=/tmp/report.xml

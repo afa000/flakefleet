@@ -76,13 +76,18 @@ func (t Tally) Tests() []Test {
 	for _, test := range t {
 		tests = append(tests, *test)
 	}
+	Sort(tests)
+	return tests
+}
+
+// Sort puts the highest failure rate first.
+func Sort(tests []Test) {
 	sort.Slice(tests, func(i, j int) bool {
 		if tests[i].Rate() != tests[j].Rate() {
 			return tests[i].Rate() > tests[j].Rate()
 		}
 		return tests[i].Name < tests[j].Name
 	})
-	return tests
 }
 
 // Wilson returns the 95% Wilson score interval for failures out of runs. Unlike

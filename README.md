@@ -7,9 +7,12 @@ test that fails 5% of the time usually passes. FlakeFleet repeats the whole suit
 in fresh Docker containers, counts every result and shows how certain each
 failure rate is.
 
-**Status:** early. It runs on one machine, one run at a time. Next is spreading
-runs over several workers without losing or double-counting any when a worker
-crashes.
+It works in two ways: `flakefleet run` repeats a suite in a simple loop, and an API
+with several workers shares the runs out and keeps the counts exact even if a
+worker is killed.
+
+**Status:** early. The workers must share one Docker, so for now they run on the
+same computer. Retries for system errors are next.
 
 ## Try it
 
@@ -17,7 +20,7 @@ You need Go 1.27 and a running Docker.
 
 ```sh
 docker build -t flakefleet-sample sample
-go run ./cmd/flakefleet -image flakefleet-sample -runs 100
+go run ./cmd/flakefleet run -image flakefleet-sample -runs 100
 ```
 
 The [sample suite](sample/test_sample.py) has tests with known failure rates, so
@@ -37,6 +40,63 @@ The flaky tests are random, so your numbers will differ. "No failures seen" is
 not "stable": after 100 clean runs, a failure rate of up to about 3.7% is still
 plausible.
 
+## Use several workers
+
+Start PostgreSQL and RabbitMQ, then the API and as many workers as you like, each
+in its own terminal:
+
+```sh
+docker compose up -d --wait
+go run ./cmd/flakefleet api
+go run ./cmd/flakefleet worker -name w1
+go run ./cmd/flakefleet worker -name w2
+```
+
+Start a campaign, then ask how it is going:
+
+```sh
+curl -X POST http://localhost:8090/campaigns -H "Content-Type: application/json" -d '{"image": "flakefleet-sample", "runs": 100}'
+curl http://localhost:8090/campaigns/1
+```
+
+In PowerShell:
+
+```powershell
+Invoke-RestMethod http://localhost:8090/campaigns -Method Post -ContentType application/json -Body '{"image": "flakefleet-sample", "runs": 100}'
+(Invoke-RestMethod http://localhost:8090/campaigns/1).tests | Format-Table
+```
+
+A campaign also accepts `command` (a list of strings), `report` and
+`timeout_seconds`.
+
+### How it stays correct
+
+```text
+POST /campaigns
+      |
+      v
+  PostgreSQL: campaign + one row per run + outbox     (one transaction)
+      |
+      |  dispatcher: send, wait for RabbitMQ to confirm, then clear the outbox
+      v
+  RabbitMQ ----> worker 1, worker 2, ...
+                    |  1. run the suite in a fresh container
+                    |  2. save the result in PostgreSQL
+                    |  3. acknowledge the job
+```
+
+| Failure | What happens |
+|---|---|
+| A worker dies before saving | RabbitMQ delivers the job again and another worker runs it |
+| A worker dies after saving, before acknowledging | The job is delivered again, found to be saved already, and only acknowledged |
+| Two workers finish the same run | The first result is kept and the second is ignored |
+| RabbitMQ is down when a campaign starts | The jobs wait in the outbox and are sent when it returns |
+| Docker stops working for a worker | The job is not acknowledged, so it is tried again |
+
+A run may *execute* more than once, but only one result is ever *counted*. The
+[worker tests](internal/worker/worker_test.go) check this by killing a real worker
+process both before and after it saves.
+
 ## Use it on your own tests
 
 Build an image with your code and its dependencies already installed, because
@@ -45,8 +105,10 @@ pytest, Gradle, Maven and Vitest can all do. Anything after `--` replaces the
 image's default command.
 
 ```sh
-flakefleet -image my-tests -runs 200 -report /tmp/report.xml -- pytest --junitxml=/tmp/report.xml
+flakefleet run -image my-tests -runs 200 -report /tmp/report.xml -- pytest --junitxml=/tmp/report.xml
 ```
+
+Options for `flakefleet run`:
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -54,6 +116,8 @@ flakefleet -image my-tests -runs 200 -report /tmp/report.xml -- pytest --junitxm
 | `-runs` | `100` | How many times to run it |
 | `-report` | `/tmp/report.xml` | Path of the report inside the container |
 | `-timeout` | `10m` | Time limit for one run |
+
+`flakefleet run` ends with one of these exit codes:
 
 | Exit code | Meaning |
 |---|---|
@@ -76,6 +140,10 @@ hide what the tool is looking for.
 
 - Only run code you trust. Containers are limited to 1 CPU, 1 GB of memory and no
   network, but they are not a complete security boundary.
+- The API has no login. It listens only on this computer by default; keep it there.
+- A killed worker can leave its container behind. With no workers running, remove
+  leftovers with `docker rm -f $(docker ps -aq --filter label=flakefleet)`.
+- Jobs already sent to RabbitMQ are lost if its data volume is deleted.
 - The report must not already exist in the image, or an old one could be read.
 - The 95% range is a Wilson score interval. It assumes runs are independent.
 
@@ -86,4 +154,12 @@ go vet ./...
 go test ./...
 ```
 
-The unit tests use a fake Docker, so they need no containers.
+The tests that need PostgreSQL and RabbitMQ are skipped by default. To include
+them:
+
+```sh
+docker compose up -d --wait
+FLAKEFLEET_INTEGRATION=1 go test ./...
+```
+
+In PowerShell, set the variable first with `$env:FLAKEFLEET_INTEGRATION = 1`.
