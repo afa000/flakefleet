@@ -107,6 +107,7 @@ func runWorker(ctx context.Context, args []string) int {
 		},
 		Log: slog.With("worker", *name),
 	}
+	go removeLeftovers(ctx, w.Log)
 	keepTrying(ctx, "worker "+*name, func() error {
 		q, err := queue.Open(amqpURL(), queueName)
 		if err != nil {
@@ -117,6 +118,20 @@ func runWorker(ctx context.Context, args []string) int {
 		return q.Consume(ctx, w.Handle)
 	})
 	return exitClean
+}
+
+// removeLeftovers looks for containers of killed workers now and every minute.
+func removeLeftovers(ctx context.Context, log *slog.Logger) {
+	for ctx.Err() == nil {
+		removed, err := runner.RemoveExpired(ctx, runner.CLI)
+		if err != nil && ctx.Err() == nil {
+			log.Warn("could not remove every leftover container", "error", err)
+		}
+		if removed > 0 {
+			log.Info("removed leftover containers", "count", removed)
+		}
+		sleep(ctx, time.Minute)
+	}
 }
 
 // keepTrying restarts fn two seconds after each failure, until ctx ends. fn opens

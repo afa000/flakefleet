@@ -5,6 +5,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -96,5 +99,49 @@ func TestRunCancelledByUserIsNotATimeout(t *testing.T) {
 	}
 	if !docker.removed {
 		t.Error("container was not removed after cancellation")
+	}
+}
+
+func TestOnlyExpiredContainersAreRemoved(t *testing.T) {
+	now := time.Now().Unix()
+	list := fmt.Sprintf("old1 %d\nbusy %d\nstuck %d\nodd ?\nold2 %d\n", now-5, now+60, now-5, now-900)
+	var removed []string
+	docker := func(_ context.Context, args ...string) ([]byte, error) {
+		id := args[len(args)-1]
+		switch {
+		case args[0] == "ps":
+			return []byte(list), nil
+		case id == "stuck":
+			return nil, errors.New("removal is already in progress")
+		}
+		removed = append(removed, id)
+		return nil, nil
+	}
+	n, err := RemoveExpired(t.Context(), docker)
+	if n != 2 || !slices.Equal(removed, []string{"old1", "old2"}) {
+		t.Errorf("removed %d: %v; want old1 and old2, and never the busy one", n, removed)
+	}
+	if err == nil {
+		t.Error("the containers that could not be handled were not reported")
+	}
+}
+
+func TestContainersExpireAfterTheTimeLimit(t *testing.T) {
+	const limit = time.Hour
+	fake := fakeDocker{state: "exited false 0", report: passing}
+	var expires int64
+	docker := func(ctx context.Context, args ...string) ([]byte, error) {
+		for _, arg := range args {
+			if value, ok := strings.CutPrefix(arg, expiresLabel+"="); ok {
+				fmt.Sscan(value, &expires)
+			}
+		}
+		return fake.run(ctx, args...)
+	}
+	if _, err := Run(t.Context(), docker, Config{Timeout: limit}); err != nil {
+		t.Fatal(err)
+	}
+	if left := time.Until(time.Unix(expires, 0)); left <= limit {
+		t.Errorf("container expires in %s, before its run has to end", left)
 	}
 }

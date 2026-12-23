@@ -32,6 +32,15 @@ const (
 	SystemError Outcome = "system error"
 )
 
+// expiresLabel is on every container and holds the time, in Unix seconds, after
+// which no worker can still be using it. A killed worker cannot remove its
+// container, and this is how others tell a leftover from one that is in use.
+const expiresLabel = "flakefleet.expires"
+
+// expiryMargin is added to a run's time limit, to leave time for creating the
+// container, copying the report and removing the container.
+const expiryMargin = time.Minute
+
 type Result struct {
 	Outcome Outcome
 	Cases   []junit.Case // set only when Completed
@@ -81,7 +90,8 @@ func Run(ctx context.Context, docker Docker, cfg Config) (Result, error) {
 }
 
 func run(ctx context.Context, docker Docker, cfg Config) Result {
-	create := []string{"create", "--label", "flakefleet", "--network", "none", "--memory", "1g", "--cpus", "1", "--pids-limit", "512", cfg.Image}
+	expires := time.Now().Add(cfg.Timeout + expiryMargin).Unix()
+	create := []string{"create", "--label", "flakefleet", "--label", fmt.Sprintf("%s=%d", expiresLabel, expires), "--network", "none", "--memory", "1g", "--cpus", "1", "--pids-limit", "512", cfg.Image}
 	out, err := docker(ctx, append(create, cfg.Command...)...)
 	if err != nil {
 		return systemError(err)
@@ -133,6 +143,34 @@ func run(ctx context.Context, docker Docker, cfg Config) Result {
 		return noResult(fmt.Errorf("suite exit code %d, but the report shows no failed test", exitCode))
 	}
 	return Result{Outcome: Completed, Cases: cases}
+}
+
+// RemoveExpired removes containers left behind by killed workers and returns how
+// many it removed. It carries on if one cannot be removed, for example because
+// another worker is removing it at the same moment.
+func RemoveExpired(ctx context.Context, docker Docker) (removed int, err error) {
+	out, err := docker(ctx, "ps", "--all", "--filter", "label="+expiresLabel, "--format", `{{.ID}} {{.Label "`+expiresLabel+`"}}`)
+	if err != nil {
+		return 0, err
+	}
+	var problems []error
+	for line := range strings.Lines(string(out)) {
+		var id string
+		var expires int64
+		if _, err := fmt.Sscan(line, &id, &expires); err != nil {
+			problems = append(problems, fmt.Errorf("read container %q: %w", line, err))
+			continue
+		}
+		if time.Now().Unix() <= expires {
+			continue // a worker may still be using it
+		}
+		if _, err := docker(ctx, "rm", "--force", "--volumes", id); err != nil {
+			problems = append(problems, err)
+			continue
+		}
+		removed++
+	}
+	return removed, errors.Join(problems...)
 }
 
 // readReport reads the single file in the tar archive that "docker cp" writes.
