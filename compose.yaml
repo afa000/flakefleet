@@ -27,6 +27,26 @@ services:
       timeout: 10s
       retries: 20
 
+  # Optional: docker compose --profile monitoring up -d --wait
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [monitoring]
+    ports: ["127.0.0.1:9090:9090"]
+    volumes: ["./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: [monitoring]
+    environment: # anyone on this computer may look, nobody can change anything
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    ports: ["127.0.0.1:3030:3000"]
+    volumes:
+      - ./monitoring/grafana/datasource.yaml:/etc/grafana/provisioning/datasources/flakefleet.yaml:ro
+      - ./monitoring/grafana/provider.yaml:/etc/grafana/provisioning/dashboards/flakefleet.yaml:ro
+      - ./monitoring/grafana/dashboard.json:/dashboards/flakefleet.json:ro
+
 volumes:
   postgres:
   rabbitmq:

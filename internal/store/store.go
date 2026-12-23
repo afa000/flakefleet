@@ -271,6 +271,14 @@ func (s *Store) checkExists(ctx context.Context, campaign int64) error {
 	return err
 }
 
+// Backlog counts the unfinished runs and the dead letters of all campaigns.
+func (s *Store) Backlog(ctx context.Context) (unfinished, dead int, err error) {
+	err = s.db.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE outcome IS NULL), count(*) FILTER (WHERE outcome = $1) FROM runs`,
+		string(runner.SystemError)).Scan(&unfinished, &dead)
+	return unfinished, dead, err
+}
+
 // cleanText removes bytes PostgreSQL cannot store as text. Without this, odd
 // output from Docker could make a result impossible to save.
 func cleanText(s string) string {

@@ -47,7 +47,10 @@ func runAPI(ctx context.Context, args []string) int {
 
 	go keepTrying(ctx, "dispatcher", func() error { return dispatchJobs(ctx, db) })
 
-	server := &http.Server{Addr: *addr, Handler: api.Handler(db, runner.CLI), ReadHeaderTimeout: 5 * time.Second}
+	mux := http.NewServeMux()
+	mux.Handle("/", api.Handler(db, runner.CLI))
+	mux.Handle("GET /metrics", metricsHandler(backlog{db}))
+	server := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -85,6 +88,7 @@ func runWorker(ctx context.Context, args []string) int {
 	host, _ := os.Hostname()
 	flags := flag.NewFlagSet("flakefleet worker", flag.ContinueOnError)
 	name := flags.String("name", fmt.Sprintf("%s-%d", host, os.Getpid()), "name saved with each result")
+	metrics := flags.String("metrics", "", "address to offer Prometheus metrics on, such as 127.0.0.1:9101 (default none)")
 	if code, ok := parse(flags, args); !ok {
 		return code
 	}
@@ -95,12 +99,19 @@ func runWorker(ctx context.Context, args []string) int {
 	}
 	defer db.Close()
 
+	seconds := newRunSeconds()
+	if *metrics != "" {
+		if err := serveMetrics(ctx, *metrics, metricsHandler(seconds)); err != nil {
+			return fail(err)
+		}
+	}
+
 	w := &worker.Worker{
 		Name:  *name,
 		Store: db,
-		Execute: func(ctx context.Context, cfg runner.Config) (runner.Result, error) {
+		Execute: timed(seconds, func(ctx context.Context, cfg runner.Config) (runner.Result, error) {
 			return runner.Run(ctx, runner.CLI, cfg)
-		},
+		}),
 		CheckDocker: func(ctx context.Context) error {
 			_, err := runner.CLI(ctx, "version", "--format", "{{.Server.Version}}")
 			return err

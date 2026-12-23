@@ -73,6 +73,12 @@ func (q *Queue) Publish(ctx context.Context, jobs []store.Job) error {
 	return nil
 }
 
+// Status returns how many jobs wait in the queue and how many workers listen to it.
+func (q *Queue) Status() (waiting, workers int, err error) {
+	info, err := q.ch.QueueDeclarePassive(q.name, true, false, false, false, nil)
+	return info.Messages, info.Consumers, err
+}
+
 // Consume passes jobs to handle one at a time until ctx ends, the connection
 // drops or handle fails. A job is acknowledged only after handle returns nil.
 func (q *Queue) Consume(ctx context.Context, handle func(context.Context, store.Job) error) error {

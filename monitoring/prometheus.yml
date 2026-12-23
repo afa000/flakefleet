@@ -1,0 +1,23 @@
+# host.docker.internal is Docker Desktop's name for this computer, where the API
+# and the workers run. Targets that are not running simply show as down.
+global:
+  scrape_interval: 2s
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["host.docker.internal:8090"]
+  - job_name: worker
+    static_configs:
+      - targets:
+          - host.docker.internal:9101
+          - host.docker.internal:9102
+          - host.docker.internal:9103
+          - host.docker.internal:9104
+          - host.docker.internal:9105
+          - host.docker.internal:9106
+          - host.docker.internal:9107
+          - host.docker.internal:9108
+  - job_name: rabbitmq
+    static_configs:
+      - targets: ["rabbitmq:15692"]
