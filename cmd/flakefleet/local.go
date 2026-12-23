@@ -12,9 +12,9 @@ import (
 	"github.com/afa000/flakefleet/internal/stats"
 )
 
-// If this many runs in a row hit a system error, the setup is probably broken
-// and carrying on would only repeat the same message.
-const maxSystemErrorsInARow = 3
+// If this many runs in a row give no result, the setup is probably broken and
+// carrying on would only repeat the same message.
+const maxUselessRunsInARow = 3
 
 func runLocal(ctx context.Context, docker runner.Docker, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("flakefleet run", flag.ContinueOnError)
@@ -48,7 +48,7 @@ func runLocal(ctx context.Context, docker runner.Docker, args []string, stdout, 
 	tally := stats.Tally{}
 	outcomes := map[runner.Outcome]int{}
 	started := time.Now()
-	errorsInARow := 0
+	uselessInARow := 0
 	for i := 1; i <= *runs; i++ {
 		result, err := runner.Run(ctx, docker, cfg)
 		if err != nil {
@@ -62,16 +62,16 @@ func runLocal(ctx context.Context, docker runner.Docker, args []string, stdout, 
 			fmt.Fprintf(stderr, "run %d: %s: %s\n", i, result.Outcome, result.Detail)
 		}
 
-		if result.Outcome != runner.SystemError {
-			errorsInARow = 0
-		} else if errorsInARow++; errorsInARow == maxSystemErrorsInARow {
-			fmt.Fprintf(stderr, "stopping after %d system errors in a row\n", errorsInARow)
+		if result.Outcome == runner.Completed || result.Outcome == runner.TimedOut {
+			uselessInARow = 0
+		} else if uselessInARow++; uselessInARow == maxUselessRunsInARow {
+			fmt.Fprintf(stderr, "stopping after %d runs in a row without a result\n", uselessInARow)
 			break
 		}
 	}
 
-	fmt.Fprintf(stdout, "%d of %d runs completed, %d timed out, %d system errors, in %s\n",
-		outcomes[runner.Completed], *runs, outcomes[runner.TimedOut], outcomes[runner.SystemError],
+	fmt.Fprintf(stdout, "%d of %d runs completed, %d timed out, %d without a result, %d system errors, in %s\n",
+		outcomes[runner.Completed], *runs, outcomes[runner.TimedOut], outcomes[runner.NoResult], outcomes[runner.SystemError],
 		time.Since(started).Round(100*time.Millisecond))
 	failed := printTests(stdout, tally.Tests())
 

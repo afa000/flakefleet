@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -87,6 +88,8 @@ func (q *Queue) Consume(ctx context.Context, handle func(context.Context, store.
 		var job store.Job
 		if err := json.Unmarshal(d.Body, &job); err != nil {
 			// It can never succeed, so drop it instead of receiving it forever.
+			// It is not ours either: Publish only sends valid jobs.
+			slog.Error("dropping a message that is not a job", "error", err)
 			if err := d.Reject(false); err != nil {
 				return err
 			}

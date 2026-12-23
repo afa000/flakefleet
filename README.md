@@ -12,7 +12,7 @@ with several workers shares the runs out and keeps the counts exact even if a
 worker is killed.
 
 **Status:** early. The workers must share one Docker, so for now they run on the
-same computer. Retries for system errors are next.
+same computer. Speed measurements are next.
 
 ## Try it
 
@@ -27,12 +27,12 @@ The [sample suite](sample/test_sample.py) has tests with known failure rates, so
 the output can be checked. One run of the command above:
 
 ```text
-100 of 100 runs completed, 0 timed out, 0 system errors, in 1m19.4s
+100 of 100 runs completed, 0 timed out, 0 without a result, 0 system errors, in 1m40.7s
 
 TEST                                FAILED    RATE     95% RANGE         VERDICT
 test_sample.test_broken             100/100   100.0%   96.3% to 100.0%   ALWAYS FAILS
-test_sample.test_flaky_20_percent   16/100    16.0%    10.1% to 24.4%    FLAKY
-test_sample.test_flaky_5_percent    5/100     5.0%     2.2% to 11.2%     FLAKY
+test_sample.test_flaky_20_percent   24/100    24.0%    16.7% to 33.2%    FLAKY
+test_sample.test_flaky_5_percent    6/100     6.0%     2.8% to 12.5%     FLAKY
 test_sample.test_stable             0/100     0.0%     0.0% to 3.7%      no failures seen
 ```
 
@@ -69,6 +69,31 @@ Invoke-RestMethod http://localhost:8090/campaigns -Method Post -ContentType appl
 A campaign also accepts `command` (a list of strings), `report` and
 `timeout_seconds`.
 
+### When Docker cannot run the suite
+
+If a container cannot be created or started, the run is tried up to 5 times. The
+waits grow from a few seconds to about half a minute and are partly random, so
+runs that failed together do not all come back together. A run that fails all 5
+attempts becomes a dead letter: it is set aside for you to look at.
+
+List a campaign's dead letters, fix the cause, then replay them. A replay gives
+each one more attempt.
+
+```sh
+curl http://localhost:8090/campaigns/1/dead-letters
+curl -X POST http://localhost:8090/campaigns/1/replay -H "Content-Type: application/json"
+```
+
+In PowerShell:
+
+```powershell
+Invoke-RestMethod http://localhost:8090/campaigns/1/dead-letters
+Invoke-RestMethod http://localhost:8090/campaigns/1/replay -Method Post -ContentType application/json
+```
+
+In a campaign's status, `system_errors` is the number of dead letters and
+`failed_attempts` counts every failed attempt, including those a retry fixed.
+
 ### How it stays correct
 
 ```text
@@ -81,7 +106,8 @@ POST /campaigns
       v
   RabbitMQ ----> worker 1, worker 2, ...
                     |  1. run the suite in a fresh container
-                    |  2. save the result in PostgreSQL
+                    |  2. save the result in PostgreSQL, or on a system error
+                    |     put the next attempt in the outbox with a send time
                     |  3. acknowledge the job
 ```
 
@@ -91,11 +117,13 @@ POST /campaigns
 | A worker dies after saving, before acknowledging | The job is delivered again, found to be saved already, and only acknowledged |
 | Two workers finish the same run | The first result is kept and the second is ignored |
 | RabbitMQ is down when a campaign starts | The jobs wait in the outbox and are sent when it returns |
-| Docker stops working for a worker | The job is not acknowledged, so it is tried again |
+| Docker stops working for a worker | The job is not acknowledged, so it is tried again. This does not use up an attempt |
+| A worker dies after saving a failed attempt, before acknowledging | The job is delivered again, but that attempt is already recorded, so it is only acknowledged. One retry is scheduled, not two |
+| Someone replays the same dead letters twice | Each run is queued once |
 
 A run may *execute* more than once, but only one result is ever *counted*. The
 [worker tests](internal/worker/worker_test.go) check this by killing a real worker
-process both before and after it saves.
+process before and after it saves a result, and after it saves a failed attempt.
 
 ## Use it on your own tests
 
@@ -131,10 +159,13 @@ Options for `flakefleet run`:
 |---|---|---|
 | The suite ran and wrote a report, with or without failing tests | completed | yes |
 | The suite was still running at the time limit | timed out | no, shown separately |
-| No container, no report, out of memory, or an exit code that contradicts the report | system error | no, shown separately |
+| The suite ran, but crashed, ran out of memory, wrote no readable report, or its exit code contradicts the report | no result | no, shown separately |
+| Docker could not create or start the container | system error | no, shown separately |
 
-A failed test is a result, not a problem to retry. Retrying until it passes would
-hide what the tool is looking for.
+Only system errors are retried, and only by the workers; `flakefleet run` just
+reports them. A failed test is a result, and a suite that hangs or crashes might
+do so only sometimes. Retrying those until they pass would hide what the tool is
+looking for.
 
 ## Limits
 
@@ -144,6 +175,9 @@ hide what the tool is looking for.
 - A killed worker can leave its container behind. With no workers running, remove
   leftovers with `docker rm -f $(docker ps -aq --filter label=flakefleet)`.
 - Jobs already sent to RabbitMQ are lost if its data volume is deleted.
+- Retries are sent by the API program, so they wait while it is stopped.
+- A job that crashes the worker program itself is not counted as a failed attempt,
+  so it would be delivered again without limit.
 - The report must not already exist in the image, or an old one could be read.
 - The 95% range is a Wilson score interval. It assumes runs are independent.
 

@@ -11,7 +11,7 @@ import (
 )
 
 // dockerWithReports returns a fake Docker whose nth container writes the nth
-// report. An empty report means the run left none, which is a system error.
+// report. An empty report means the run left none.
 func dockerWithReports(reports ...string) func(context.Context, ...string) ([]byte, error) {
 	n := -1
 	return func(_ context.Context, args ...string) ([]byte, error) {
@@ -49,8 +49,8 @@ func TestExitCodesAndCounts(t *testing.T) {
 	}{
 		{"all pass", "2", []string{pass, pass}, exitClean, "0/2"},
 		{"one failure", "3", []string{pass, fail, pass}, exitFailures, "1/3"},
-		{"a system error is not counted as a run", "3", []string{pass, "", fail}, exitError, "1/2"},
-		{"gives up when nothing works", "9", []string{"", "", ""}, exitError, "3 system errors"},
+		{"a run without a report is not counted", "3", []string{pass, "", fail}, exitError, "1/2"},
+		{"gives up when nothing works", "9", []string{"", "", ""}, exitError, "3 without a result"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var out bytes.Buffer

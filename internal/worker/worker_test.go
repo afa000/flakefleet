@@ -50,12 +50,21 @@ func victim() error {
 		fmt.Println(holding)
 		time.Sleep(time.Hour)
 	}
-	if os.Getenv("VICTIM_HOLD") == "before save" {
+	switch os.Getenv("VICTIM_HOLD") {
+	case "before save":
 		w.beforeSave = hold
-	} else {
+	case "after save":
+		w.afterSave = hold
+	case "after saving a failure":
+		w.Execute = cannotRun
 		w.afterSave = hold
 	}
 	return q.Consume(ctx, w.Handle)
+}
+
+// cannotRun acts like Docker refusing to start the suite.
+func cannotRun(context.Context, runner.Config) (runner.Result, error) {
+	return runner.Result{Outcome: runner.SystemError, Detail: "no such image"}, nil
 }
 
 // newWorker returns a worker whose suite always has one failing and one passing
@@ -159,32 +168,148 @@ func killWorkerWhileHolding(t *testing.T, env ...string) {
 	}
 }
 
-func TestSystemErrorIsSavedOnlyIfDockerWorks(t *testing.T) {
-	db, _ := testenv.Store(t)
+// oneRun creates a campaign with a single run and returns its first job.
+func oneRun(t *testing.T, db *store.Store) store.Job {
+	t.Helper()
 	id, err := db.CreateCampaign(t.Context(), store.Campaign{Image: "x", Report: "/r.xml", Timeout: time.Minute, Runs: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	job := store.Job{Campaign: id, Run: 1}
+	return store.Job{Campaign: id, Run: 1}
+}
+
+// A worker dies after saving a failed attempt and its retry, but before
+// acknowledging. The job is delivered again, and must not be run early or
+// schedule a second retry.
+func TestRetryIsScheduledOnceAfterAWorkerIsKilled(t *testing.T) {
+	db, dbURL := testenv.Store(t)
+	amqpURL, queueName := testenv.AMQP(t)
+	q, err := queue.Open(amqpURL, queueName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	job := oneRun(t, db)
+	if _, err := db.Dispatch(t.Context(), q.Publish); err != nil {
+		t.Fatal(err)
+	}
+	killWorkerWhileHolding(t, "VICTIM_HOLD=after saving a failure", "VICTIM_DB="+dbURL, "VICTIM_AMQP="+amqpURL, "VICTIM_QUEUE="+queueName)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var executed atomic.Int32
+	survivor := newWorker(db, "survivor", &executed)
+	err = q.Consume(ctx, func(ctx context.Context, again store.Job) error {
+		defer cancel()
+		if again != job {
+			t.Errorf("got %+v, want the unacknowledged %+v", again, job)
+		}
+		return survivor.Handle(ctx, again)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("the job was not delivered again: %v", err)
+	}
+	sum, err := db.Summary(t.Context(), job.Campaign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if executed.Load() != 0 || sum.FailedAttempts != 1 || sum.Pending() != 1 {
+		t.Errorf("executed %d times, summary %+v; want one failed attempt waiting for its retry", executed.Load(), sum)
+	}
+}
+
+func TestARunThatAlwaysFailsBecomesADeadLetterAndCanBeReplayed(t *testing.T) {
+	db, _ := testenv.Store(t)
+	job := oneRun(t, db)
+	w := newWorker(db, "w", nil)
+	fixed := w.Execute
+	w.Execute = cannotRun
+
+	for ; job.Attempt < maxAttempts; job.Attempt++ {
+		if dead, err := db.DeadLetters(t.Context(), job.Campaign); err != nil || len(dead) != 0 {
+			t.Fatalf("given up after %d attempts, want %d (err %v)", job.Attempt, maxAttempts, err)
+		}
+		if err := w.Handle(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dead, err := db.DeadLetters(t.Context(), job.Campaign)
+	if err != nil || len(dead) != 1 || dead[0].Attempts != maxAttempts || dead[0].Detail != "no such image" {
+		t.Fatalf("dead letters %+v, err %v; want one", dead, err)
+	}
+
+	// Replaying before the problem is fixed gives one more attempt each time. The
+	// attempt number grows without limit, and that must not break anything.
+	for range 40 {
+		if n, err := db.Replay(t.Context(), job.Campaign); err != nil || n != 1 {
+			t.Fatalf("replayed %d, err %v", n, err)
+		}
+		if err := w.Handle(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		job.Attempt++
+	}
+
+	// Someone repairs the problem and replays the run.
+	w.Execute = fixed
+	if n, err := db.Replay(t.Context(), job.Campaign); err != nil || n != 1 {
+		t.Fatalf("replayed %d, err %v", n, err)
+	}
+	if err := w.Handle(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	if sum, err := db.Summary(t.Context(), job.Campaign); err != nil || sum.Completed != 1 || sum.SystemErrors != 0 || sum.FailedAttempts != job.Attempt {
+		t.Errorf("after the replay: %+v, err %v", sum, err)
+	}
+}
+
+// A suite that crashed might crash only sometimes. A retry would hide that.
+func TestASuiteWithoutAResultIsNotRetried(t *testing.T) {
+	db, _ := testenv.Store(t)
+	job := oneRun(t, db)
 	w := newWorker(db, "w", nil)
 	w.Execute = func(context.Context, runner.Config) (runner.Result, error) {
-		return runner.Result{Outcome: runner.SystemError, Detail: "no report"}, nil
+		return runner.Result{Outcome: runner.NoResult, Detail: "container ran out of memory"}, nil
 	}
-
-	w.CheckDocker = func(context.Context) error { return errors.New("daemon is down") }
-	if err := w.Handle(t.Context(), job); err == nil {
-		t.Error("Docker is down: the job must not be acknowledged")
-	}
-	if sum, _ := db.Summary(t.Context(), id); sum.Pending() != 1 {
-		t.Errorf("Docker is down: nothing should be saved, got %+v", sum)
-	}
-
-	w.CheckDocker = func(context.Context) error { return nil }
 	if err := w.Handle(t.Context(), job); err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-	if sum, _ := db.Summary(t.Context(), id); sum.SystemErrors != 1 {
-		t.Errorf("Docker works: want one saved system error, got %+v", sum)
+	if sum, err := db.Summary(t.Context(), job.Campaign); err != nil || sum.NoResult != 1 || sum.FailedAttempts != 0 {
+		t.Errorf("got %+v, err %v; want it saved after one attempt", sum, err)
+	}
+}
+
+func TestNothingIsSavedWhileDockerIsDown(t *testing.T) {
+	db, _ := testenv.Store(t)
+	job := oneRun(t, db)
+	w := newWorker(db, "w", nil)
+	w.CheckDocker = func(context.Context) error { return errors.New("daemon is down") }
+	for _, outcome := range []runner.Outcome{runner.SystemError, runner.NoResult} {
+		w.Execute = func(context.Context, runner.Config) (runner.Result, error) {
+			return runner.Result{Outcome: outcome}, nil
+		}
+		if err := w.Handle(t.Context(), job); err == nil {
+			t.Errorf("%s: the job must not be acknowledged", outcome)
+		}
+		if sum, err := db.Summary(t.Context(), job.Campaign); err != nil || sum.Pending() != 1 || sum.FailedAttempts != 0 {
+			t.Errorf("%s: want nothing saved, got %+v, err %v", outcome, sum, err)
+		}
+	}
+}
+
+func TestBackoffGrowsAndVaries(t *testing.T) {
+	for attempt, longest := range []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second} {
+		seen := map[time.Duration]bool{}
+		for range 100 {
+			wait := backoff(attempt)
+			if wait < longest/2 || wait >= longest {
+				t.Fatalf("attempt %d: waited %s, want from %s to %s", attempt, wait, longest/2, longest)
+			}
+			seen[wait] = true
+		}
+		if len(seen) < 2 {
+			t.Errorf("attempt %d: the wait never varies", attempt)
+		}
 	}
 }
 
