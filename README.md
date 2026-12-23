@@ -12,7 +12,7 @@ with several workers shares the runs out and keeps the counts exact even if a
 worker is killed.
 
 **Status:** early. The workers must share one Docker, so for now they run on the
-same computer. Speed measurements are next.
+same computer.
 
 ## Try it
 
@@ -119,11 +119,58 @@ POST /campaigns
 | RabbitMQ is down when a campaign starts | The jobs wait in the outbox and are sent when it returns |
 | Docker stops working for a worker | The job is not acknowledged, so it is tried again. This does not use up an attempt |
 | A worker dies after saving a failed attempt, before acknowledging | The job is delivered again, but that attempt is already recorded, so it is only acknowledged. One retry is scheduled, not two |
+| A worker is killed and leaves its container running | Each container is labelled with the time by which its run must be over. Workers remove containers past that time |
 | Someone replays the same dead letters twice | Each run is queued once |
 
 A run may *execute* more than once, but only one result is ever *counted*. The
 [worker tests](internal/worker/worker_test.go) check this by killing a real worker
 process before and after it saves a result, and after it saves a failed attempt.
+
+## How fast is it?
+
+It depends on the suite. These are median times for one campaign, on one computer
+(i7-12700K, 32 GB, Windows 11, Docker Desktop):
+
+| Workers | CPU-heavy suite, 24 runs | Speedup | Very short suite, 40 runs | Speedup |
+|---:|---:|---:|---:|---:|
+| 1 | 53.2 s | 1.00x | 34.6 s | 1.00x |
+| 2 | 27.9 s | 1.91x | 20.0 s | 1.73x |
+| 4 | 15.2 s | 3.49x | 13.2 s | 2.63x |
+| 8 | 9.4 s | 5.65x | 8.8 s | 3.93x |
+
+One run takes about 2.2 s in the first suite and 0.9 s in the second. With 8
+workers, each run costs roughly 0.9 s of extra worker time in both. That points to
+a fixed cost per run, probably Docker creating and removing many containers at
+once, so workers help most when the suite itself is slow.
+
+The CPU-heavy suite was timed 5 times per row and the short one 3 times. To repeat
+this, start the services and the API as above, but no workers, because the
+benchmark starts its own:
+
+```sh
+go run ./cmd/flakefleet bench -workers "1,2,4,8" -runs 24 -rounds 5 -- pytest -q cpu_suite.py --junitxml=/tmp/report.xml
+go run ./cmd/flakefleet bench -workers "1,2,4,8" -runs 40
+```
+
+In Git Bash on Windows, run `export MSYS_NO_PATHCONV=1` first. Otherwise it turns
+`/tmp/report.xml` into a Windows path.
+
+## Watch it work
+
+Prometheus collects numbers from the API, the workers and RabbitMQ, and Grafana
+draws them. This part needs Docker Desktop, because Prometheus runs in a container
+and has to reach programs on your computer.
+
+```sh
+docker compose --profile monitoring up -d --wait
+go run ./cmd/flakefleet api
+go run ./cmd/flakefleet worker -name w1 -metrics 127.0.0.1:9101
+go run ./cmd/flakefleet worker -name w2 -metrics 127.0.0.1:9102
+```
+
+Then open <http://localhost:3030/d/flakefleet>. It shows the runs left to do, dead
+letters, the speed of each worker, how long runs take and the jobs waiting in
+RabbitMQ. Prometheus looks for workers on ports 9101 to 9108.
 
 ## Use it on your own tests
 
@@ -172,8 +219,9 @@ looking for.
 - Only run code you trust. Containers are limited to 1 CPU, 1 GB of memory and no
   network, but they are not a complete security boundary.
 - The API has no login. It listens only on this computer by default; keep it there.
-- A killed worker can leave its container behind. With no workers running, remove
-  leftovers with `docker rm -f $(docker ps -aq --filter label=flakefleet)`.
+- A killed worker leaves its container behind. The other workers remove it, but only
+  one to two minutes after the run's time limit, because until then it might still
+  be in use. `flakefleet run` does not remove leftovers itself.
 - Jobs already sent to RabbitMQ are lost if its data volume is deleted.
 - Retries are sent by the API program, so they wait while it is stopped.
 - A job that crashes the worker program itself is not counted as a failed attempt,

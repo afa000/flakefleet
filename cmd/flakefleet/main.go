@@ -23,6 +23,7 @@ commands:
   run      repeat a suite on this computer and print the results
   api      accept campaigns over HTTP and queue their runs
   worker   take queued runs and save their results
+  bench    measure how long a campaign takes with 1, 2 and 4 workers
 
 Use "flakefleet COMMAND -h" to see a command's options.`
 
@@ -42,6 +43,8 @@ func dispatch(ctx context.Context, args []string) int {
 			return runAPI(ctx, args[1:])
 		case "worker":
 			return runWorker(ctx, args[1:])
+		case "bench":
+			return runBench(ctx, args[1:])
 		}
 	}
 	fmt.Fprintln(os.Stderr, usage)
