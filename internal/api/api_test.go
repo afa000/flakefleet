@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -70,7 +71,27 @@ func TestCampaignsAPI(t *testing.T) {
 			t.Errorf("response is missing %s: %s", want, w.Body)
 		}
 	}
-	for _, path := range []string{"/campaigns/999", "/campaigns/abc"} {
+
+	if _, err := db.SaveFailure(t.Context(), store.Job{Campaign: created.ID, Run: 2}, "w", "no such image", 0, true); err != nil {
+		t.Fatal(err)
+	}
+	campaign := fmt.Sprintf("/campaigns/%d", created.ID)
+	for _, c := range []struct{ method, path, kind, want string }{
+		{"GET", "/dead-letters", "", `[{"run":2,"attempts":1,"worker":"w","detail":"no such image"}]`},
+		{"POST", "/replay", "text/plain", `{"error":"Content-Type must be application/json"}`},
+		{"POST", "/replay", "application/json", `{"replayed":1}`},
+		{"POST", "/replay", "application/json", `{"replayed":0}`},
+		{"GET", "/dead-letters", "", `[]`},
+	} {
+		if w := call(c.method, campaign+c.path, c.kind, ""); strings.TrimSpace(w.Body.String()) != c.want {
+			t.Errorf("%s %s: got %d %s, want %s", c.method, c.path, w.Code, w.Body, c.want)
+		}
+	}
+	if w := call("POST", "/campaigns/999/replay", "application/json", ""); w.Code != http.StatusNotFound {
+		t.Errorf("replay of an unknown campaign: got %d, want 404", w.Code)
+	}
+
+	for _, path := range []string{"/campaigns/999", "/campaigns/abc", "/campaigns/999/dead-letters"} {
 		if w := call("GET", path, "", ""); w.Code != http.StatusNotFound {
 			t.Errorf("%s: got %d, want 404", path, w.Code)
 		}

@@ -31,14 +31,17 @@ type campaignRequest struct {
 }
 
 type campaignResponse struct {
-	ID           int64        `json:"id"`
-	Image        string       `json:"image"`
-	Runs         int          `json:"runs"`
-	Pending      int          `json:"pending"`
-	Completed    int          `json:"completed"`
-	TimedOut     int          `json:"timed_out"`
-	SystemErrors int          `json:"system_errors"`
-	Tests        []testResult `json:"tests"`
+	ID           int64  `json:"id"`
+	Image        string `json:"image"`
+	Runs         int    `json:"runs"`
+	Pending      int    `json:"pending"`
+	Completed    int    `json:"completed"`
+	TimedOut     int    `json:"timed_out"`
+	NoResult     int    `json:"no_result"`
+	SystemErrors int    `json:"system_errors"` // dead letters
+	// FailedAttempts counts every system error, including those a retry fixed.
+	FailedAttempts int          `json:"failed_attempts"`
+	Tests          []testResult `json:"tests"`
 }
 
 type testResult struct {
@@ -51,6 +54,13 @@ type testResult struct {
 	Verdict stats.Verdict `json:"verdict"`
 }
 
+type deadLetter struct {
+	Run      int    `json:"run"`
+	Attempts int    `json:"attempts"`
+	Worker   string `json:"worker"`
+	Detail   string `json:"detail"`
+}
+
 type server struct {
 	db     *store.Store
 	docker runner.Docker
@@ -61,15 +71,25 @@ func Handler(db *store.Store, docker runner.Docker) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /campaigns", s.create)
 	mux.HandleFunc("GET /campaigns/{id}", s.show)
+	mux.HandleFunc("GET /campaigns/{id}/dead-letters", s.deadLetters)
+	mux.HandleFunc("POST /campaigns/{id}/replay", s.replay)
 	return mux
 }
 
-func (s server) create(w http.ResponseWriter, r *http.Request) {
-	// Any web page can make a browser send a plain-text POST to this address, and
-	// a campaign starts containers. Browsers must ask permission before sending
-	// JSON to another site, and this server never grants it.
-	if kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); kind != "application/json" {
+// isJSON refuses requests that are not marked as JSON. Any web page can make a
+// browser send a plain POST to this address, and these requests start containers.
+// Browsers must ask permission before sending JSON to another site, and this
+// server never grants it.
+func isJSON(w http.ResponseWriter, r *http.Request) bool {
+	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if kind != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+	}
+	return kind == "application/json"
+}
+
+func (s server) create(w http.ResponseWriter, r *http.Request) {
+	if !isJSON(w, r) {
 		return
 	}
 	req := campaignRequest{Runs: 100, TimeoutSeconds: 600}
@@ -109,22 +129,15 @@ func (s server) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s server) show(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	sum, err := s.db.Summary(r.Context(), campaignID(r))
 	if err != nil {
-		writeError(w, http.StatusNotFound, "no such campaign")
-		return
-	}
-	sum, err := s.db.Summary(r.Context(), id)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "no such campaign")
-		return
-	} else if err != nil {
-		internalError(w, err)
+		storeError(w, err)
 		return
 	}
 	resp := campaignResponse{
 		ID: sum.ID, Image: sum.Image, Runs: sum.Runs, Pending: sum.Pending(),
-		Completed: sum.Completed, TimedOut: sum.TimedOut, SystemErrors: sum.SystemErrors,
+		Completed: sum.Completed, TimedOut: sum.TimedOut, NoResult: sum.NoResult,
+		SystemErrors: sum.SystemErrors, FailedAttempts: sum.FailedAttempts,
 		Tests: []testResult{},
 	}
 	for _, t := range sum.Tests {
@@ -132,6 +145,49 @@ func (s server) show(w http.ResponseWriter, r *http.Request) {
 		resp.Tests = append(resp.Tests, testResult{t.Name, t.Failed, t.Runs(), t.Rate(), low, high, t.Verdict()})
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s server) deadLetters(w http.ResponseWriter, r *http.Request) {
+	dead, err := s.db.DeadLetters(r.Context(), campaignID(r))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	resp := make([]deadLetter, len(dead))
+	for i, d := range dead {
+		resp[i] = deadLetter(d)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s server) replay(w http.ResponseWriter, r *http.Request) {
+	if !isJSON(w, r) {
+		return
+	}
+	replayed, err := s.db.Replay(r.Context(), campaignID(r))
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"replayed": replayed})
+}
+
+// campaignID reads the ID from the address. Anything that is not a number
+// becomes 0, which no campaign has.
+func campaignID(r *http.Request) int64 {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+func storeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "no such campaign")
+		return
+	}
+	internalError(w, err)
 }
 
 func internalError(w http.ResponseWriter, err error) {

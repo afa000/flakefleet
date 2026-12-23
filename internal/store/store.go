@@ -32,22 +32,35 @@ type Campaign struct {
 	Runs    int
 }
 
-// Job names one run of one campaign. It is the message sent to workers, and the
-// pair is the key that stops a run from being counted twice.
+// Job names one attempt at one run of one campaign. It is the message sent to
+// workers. Campaign and Run are the key that stops a run from being counted
+// twice. Attempt starts at 0 and stops one failure from being counted twice.
 type Job struct {
 	Campaign int64 `json:"campaign"`
 	Run      int   `json:"run"`
+	Attempt  int   `json:"attempt"`
 }
 
 // Summary is the current state of a campaign.
 type Summary struct {
 	Campaign
-	Completed, TimedOut, SystemErrors int
-	Tests                             []stats.Test
+	Completed, TimedOut, NoResult, SystemErrors int
+	FailedAttempts                              int // includes the ones that a retry fixed
+	Tests                                       []stats.Test
 }
 
 // Pending is the number of runs without a saved result.
-func (s Summary) Pending() int { return s.Runs - s.Completed - s.TimedOut - s.SystemErrors }
+func (s Summary) Pending() int {
+	return s.Runs - s.Completed - s.TimedOut - s.NoResult - s.SystemErrors
+}
+
+// DeadLetter is a run that failed every attempt and waits for a person.
+type DeadLetter struct {
+	Run      int
+	Attempts int
+	Worker   string // the last one to try
+	Detail   string // what went wrong the last time
+}
 
 type Store struct{ db *pgxpool.Pool }
 
@@ -98,15 +111,16 @@ func (s *Store) CreateCampaign(ctx context.Context, c Campaign) (id int64, err e
 	return id, err
 }
 
-// Dispatch takes up to 100 jobs from the outbox, passes them to publish and
-// removes them only if publish succeeds. A crash in between sends the same jobs
+// Dispatch takes up to 100 jobs that are due from the outbox, passes them to
+// publish and removes them only if publish succeeds. A crash in between sends the same jobs
 // again later, which is safe because SaveResult ignores repeats.
 //
 // SKIP LOCKED lets several dispatchers work at once without taking the same rows.
 func (s *Store) Dispatch(ctx context.Context, publish func(context.Context, []Job) error) (sent int, err error) {
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id, campaign_id, run_number FROM outbox
+			SELECT id, campaign_id, run_number, attempt FROM outbox
+			WHERE send_after <= now()
 			ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED`)
 		if err != nil {
 			return err
@@ -115,7 +129,7 @@ func (s *Store) Dispatch(ctx context.Context, publish func(context.Context, []Jo
 		var jobs []Job
 		var id int64
 		var job Job
-		if _, err := pgx.ForEachRow(rows, []any{&id, &job.Campaign, &job.Run}, func() error {
+		if _, err := pgx.ForEachRow(rows, []any{&id, &job.Campaign, &job.Run, &job.Attempt}, func() error {
 			ids, jobs = append(ids, id), append(jobs, job)
 			return nil
 		}); err != nil || len(jobs) == 0 {
@@ -131,20 +145,21 @@ func (s *Store) Dispatch(ctx context.Context, publish func(context.Context, []Jo
 	return sent, err
 }
 
-// Load returns the campaign a job belongs to, and whether that run already has a
-// saved result.
-func (s *Store) Load(ctx context.Context, job Job) (c Campaign, done bool, err error) {
+// Load returns the campaign a job belongs to, and whether the job is still
+// needed. It is not if the run is finished or this attempt already failed.
+func (s *Store) Load(ctx context.Context, job Job) (c Campaign, needed bool, err error) {
 	var seconds int
 	err = s.db.QueryRow(ctx, `
-		SELECT c.id, c.image, c.command, c.report, c.timeout_seconds, c.runs, r.outcome IS NOT NULL
+		SELECT c.id, c.image, c.command, c.report, c.timeout_seconds, c.runs,
+			r.outcome IS NULL AND r.attempts = $3
 		FROM campaigns c JOIN runs r ON r.campaign_id = c.id
-		WHERE c.id = $1 AND r.number = $2`, job.Campaign, job.Run).
-		Scan(&c.ID, &c.Image, &c.Command, &c.Report, &seconds, &c.Runs, &done)
+		WHERE c.id = $1 AND r.number = $2`, job.Campaign, job.Run, job.Attempt).
+		Scan(&c.ID, &c.Image, &c.Command, &c.Report, &seconds, &c.Runs, &needed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}
 	c.Timeout = time.Duration(seconds) * time.Second
-	return c, done, err
+	return c, needed, err
 }
 
 // SaveResult records the result of one run, once. It returns false, and changes
@@ -177,6 +192,85 @@ func (s *Store) SaveResult(ctx context.Context, job Job, worker string, r runner
 	return saved && err == nil, err
 }
 
+// SaveFailure records that one attempt could not run the suite. It then either
+// schedules the next attempt after wait or, if giveUp is set, finishes the run as
+// a dead letter. Like SaveResult it works once: it returns false, and changes
+// nothing, if this attempt was already recorded or the run is finished.
+//
+// The failure and the next job are saved in one transaction, so a crash can
+// neither lose the retry nor schedule it twice.
+func (s *Store) SaveFailure(ctx context.Context, job Job, worker, detail string, wait time.Duration, giveUp bool) (saved bool, err error) {
+	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE runs SET attempts = attempts + 1, detail = $4, worker = $5
+			WHERE campaign_id = $1 AND number = $2 AND attempts = $3 AND outcome IS NULL`,
+			job.Campaign, job.Run, job.Attempt, cleanText(detail), worker)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		if giveUp {
+			_, err = tx.Exec(ctx, `
+				UPDATE runs SET outcome = $3, finished_at = now()
+				WHERE campaign_id = $1 AND number = $2`,
+				job.Campaign, job.Run, string(runner.SystemError))
+		} else {
+			_, err = tx.Exec(ctx, `
+				INSERT INTO outbox (campaign_id, run_number, attempt, send_after)
+				VALUES ($1, $2, $3, now() + make_interval(secs => $4))`,
+				job.Campaign, job.Run, job.Attempt+1, wait.Seconds())
+		}
+		saved = err == nil
+		return err
+	})
+	return saved && err == nil, err
+}
+
+// DeadLetters lists the runs of a campaign that failed every attempt.
+func (s *Store) DeadLetters(ctx context.Context, campaign int64) ([]DeadLetter, error) {
+	if err := s.checkExists(ctx, campaign); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT number, attempts, worker, detail FROM runs
+		WHERE campaign_id = $1 AND outcome = $2 ORDER BY number`,
+		campaign, string(runner.SystemError))
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[DeadLetter])
+}
+
+// Replay gives every dead letter of a campaign one more attempt and returns how
+// many there were. Reopening the runs and queueing their jobs is one statement,
+// so asking twice at the same moment still queues each run once.
+//
+// The attempt number keeps counting up. If it restarted at 0, an old message for
+// attempt 0 could be mistaken for the new one.
+func (s *Store) Replay(ctx context.Context, campaign int64) (replayed int, err error) {
+	if err := s.checkExists(ctx, campaign); err != nil {
+		return 0, err
+	}
+	tag, err := s.db.Exec(ctx, `
+		WITH reopened AS (
+			UPDATE runs SET outcome = NULL, finished_at = NULL
+			WHERE campaign_id = $1 AND outcome = $2
+			RETURNING campaign_id, number, attempts
+		)
+		INSERT INTO outbox (campaign_id, run_number, attempt)
+		SELECT campaign_id, number, attempts FROM reopened ORDER BY number`,
+		campaign, string(runner.SystemError))
+	return int(tag.RowsAffected()), err
+}
+
+func (s *Store) checkExists(ctx context.Context, campaign int64) error {
+	var exists bool
+	err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT FROM campaigns WHERE id = $1)`, campaign).Scan(&exists)
+	if err == nil && !exists {
+		err = ErrNotFound
+	}
+	return err
+}
+
 // cleanText removes bytes PostgreSQL cannot store as text. Without this, odd
 // output from Docker could make a result impossible to save.
 func cleanText(s string) string {
@@ -194,12 +288,14 @@ func (s *Store) Summary(ctx context.Context, id int64) (Summary, error) {
 			SELECT c.id, c.image, c.command, c.report, c.timeout_seconds, c.runs,
 				count(*) FILTER (WHERE r.outcome = $2),
 				count(*) FILTER (WHERE r.outcome = $3),
-				count(*) FILTER (WHERE r.outcome = $4)
+				count(*) FILTER (WHERE r.outcome = $4),
+				count(*) FILTER (WHERE r.outcome = $5),
+				sum(r.attempts)
 			FROM campaigns c JOIN runs r ON r.campaign_id = c.id
 			WHERE c.id = $1 GROUP BY c.id`,
-			id, string(runner.Completed), string(runner.TimedOut), string(runner.SystemError)).
+			id, string(runner.Completed), string(runner.TimedOut), string(runner.NoResult), string(runner.SystemError)).
 			Scan(&sum.ID, &sum.Image, &sum.Command, &sum.Report, &seconds, &sum.Runs,
-				&sum.Completed, &sum.TimedOut, &sum.SystemErrors)
+				&sum.Completed, &sum.TimedOut, &sum.NoResult, &sum.SystemErrors, &sum.FailedAttempts)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		} else if err != nil {

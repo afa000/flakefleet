@@ -52,7 +52,7 @@ func (f *fakeDocker) run(ctx context.Context, args ...string) ([]byte, error) {
 	return nil, errors.New("unexpected docker command: " + args[0])
 }
 
-func TestRunSeparatesTestFailuresFromSystemErrors(t *testing.T) {
+func TestRunDecidesWhatEachOutcomeMeans(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		docker fakeDocker
@@ -62,10 +62,10 @@ func TestRunSeparatesTestFailuresFromSystemErrors(t *testing.T) {
 		{"a failing test is a result", fakeDocker{state: "exited false 1", report: failing}, Completed},
 		{"container cannot be created", fakeDocker{createErr: errors.New("daemon is down")}, SystemError},
 		{"container never starts", fakeDocker{state: "created false 127"}, SystemError},
-		{"out of memory", fakeDocker{state: "exited true 137", report: failing}, SystemError},
-		{"no report", fakeDocker{state: "exited false 2"}, SystemError},
-		{"damaged report", fakeDocker{state: "exited false 0", report: "<testsuite>"}, SystemError},
-		{"exit code disagrees with report", fakeDocker{state: "exited false 3", report: passing}, SystemError},
+		{"out of memory", fakeDocker{state: "exited true 137", report: failing}, NoResult},
+		{"no report", fakeDocker{state: "exited false 2"}, NoResult},
+		{"damaged report", fakeDocker{state: "exited false 0", report: "<testsuite>"}, NoResult},
+		{"exit code disagrees with report", fakeDocker{state: "exited false 3", report: passing}, NoResult},
 		{"suite hangs", fakeDocker{hang: true}, TimedOut},
 	} {
 		t.Run(c.name, func(t *testing.T) {

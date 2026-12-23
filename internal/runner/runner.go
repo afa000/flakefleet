@@ -23,8 +23,12 @@ const (
 	// TimedOut means the suite ran too long. It might be a real deadlock, so it
 	// is reported separately from both test failures and system errors.
 	TimedOut Outcome = "timed out"
-	// SystemError means the run says nothing about the tests, for example
-	// because Docker could not start it or no report was written.
+	// NoResult means the suite ran but left nothing we can trust: it ran out of
+	// memory, crashed or wrote no readable report. Like a timeout this may be the
+	// suite's own fault, so it is reported and never retried.
+	NoResult Outcome = "no result"
+	// SystemError means Docker could not run the suite at all. That says nothing
+	// about the tests, so trying again is safe.
 	SystemError Outcome = "system error"
 )
 
@@ -110,23 +114,23 @@ func run(ctx context.Context, docker Docker, cfg Config) Result {
 	if _, err := fmt.Sscan(string(out), &status, &outOfMemory, &exitCode); err != nil {
 		return systemError(fmt.Errorf("read container state %q: %w", out, err))
 	}
-	if outOfMemory {
-		return systemError(errors.New("container ran out of memory"))
-	}
 	if status != "exited" {
 		return systemError(fmt.Errorf("container is %q instead of exited: %w", status, startErr))
+	}
+	if outOfMemory {
+		return noResult(errors.New("container ran out of memory"))
 	}
 
 	archive, err := docker(ctx, "cp", id+":"+cfg.Report, "-")
 	if err != nil {
-		return systemError(fmt.Errorf("no report (suite exit code %d): %w", exitCode, err))
+		return noResult(fmt.Errorf("no report (suite exit code %d): %w", exitCode, err))
 	}
 	cases, err := readReport(archive)
 	if err != nil {
-		return systemError(fmt.Errorf("suite exit code %d: %w", exitCode, err))
+		return noResult(fmt.Errorf("suite exit code %d: %w", exitCode, err))
 	}
 	if exitCode != 0 && !anyFailed(cases) {
-		return systemError(fmt.Errorf("suite exit code %d, but the report shows no failed test", exitCode))
+		return noResult(fmt.Errorf("suite exit code %d, but the report shows no failed test", exitCode))
 	}
 	return Result{Outcome: Completed, Cases: cases}
 }
@@ -151,6 +155,10 @@ func anyFailed(cases []junit.Case) bool {
 		}
 	}
 	return false
+}
+
+func noResult(err error) Result {
+	return Result{Outcome: NoResult, Detail: err.Error()}
 }
 
 func systemError(err error) Result {
