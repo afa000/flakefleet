@@ -175,13 +175,19 @@ RabbitMQ. Prometheus looks for workers on ports 9101 to 9108.
 ## Use it on your own tests
 
 Build an image with your code and its dependencies already installed, because
-runs have no network access. The suite must write a JUnit XML report, which
-pytest, Gradle, Maven and Vitest can all do. Anything after `--` replaces the
-image's default command.
+runs have no network access. The suite must write JUnit XML, either as one file or
+as a folder of files. Many test tools can do this; pytest and Gradle have been
+tried here. Anything after `--` replaces the image's default command.
 
 ```sh
 flakefleet run -image my-tests -runs 200 -report /tmp/report.xml -- pytest --junitxml=/tmp/report.xml
+flakefleet run -image my-tests -runs 200 -report /app/build/test-results/test -- ./gradlew --offline --no-daemon test --rerun
 ```
+
+Gradle needs `--rerun`. Without it, Gradle skips tests that already passed while
+the image was built and leaves the old reports in place. FlakeFleet notices
+reports that are older than the run and records "no result" instead of counting
+them.
 
 Options for `flakefleet run`:
 
@@ -189,7 +195,7 @@ Options for `flakefleet run`:
 |---|---|---|
 | `-image` | required | Docker image that contains the suite |
 | `-runs` | `100` | How many times to run it |
-| `-report` | `/tmp/report.xml` | Path of the report inside the container |
+| `-report` | `/tmp/report.xml` | Report inside the container, or a folder. Every `.xml` file in a folder is read, including subfolders |
 | `-timeout` | `10m` | Time limit for one run |
 
 `flakefleet run` ends with one of these exit codes:
@@ -206,7 +212,7 @@ Options for `flakefleet run`:
 |---|---|---|
 | The suite ran and wrote a report, with or without failing tests | completed | yes |
 | The suite was still running at the time limit | timed out | no, shown separately |
-| The suite ran, but crashed, ran out of memory, wrote no readable report, or its exit code contradicts the report | no result | no, shown separately |
+| The suite ran, but crashed, ran out of memory, wrote no readable report, left only an old one, or its exit code contradicts the report | no result | no, shown separately |
 | Docker could not create or start the container | system error | no, shown separately |
 
 Only system errors are retried, and only by the workers; `flakefleet run` just
@@ -226,7 +232,8 @@ looking for.
 - Retries are sent by the API program, so they wait while it is stopped.
 - A job that crashes the worker program itself is not counted as a failed attempt,
   so it would be delivered again without limit.
-- The report must not already exist in the image, or an old one could be read.
+- In a report folder, a class whose report is missing cannot be noticed if another
+  test failed. That test then shows fewer runs than the others.
 - The 95% range is a Wilson score interval. It assumes runs are independent.
 
 ## Development
