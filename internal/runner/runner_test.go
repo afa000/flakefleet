@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/afa000/flakefleet/internal/junit"
 )
 
 const (
@@ -23,8 +25,17 @@ type fakeDocker struct {
 	hang      bool
 	state     string
 	report    string // empty means the suite wrote no report
+	files     []file // used instead of report if the suite wrote a folder
 	removed   bool
 }
+
+// file is one entry of a report folder. A name ending in / is a folder.
+type file struct {
+	name, content string
+	age           time.Duration // how long before the run started it was written
+}
+
+var containerStart = time.Now()
 
 func (f *fakeDocker) run(ctx context.Context, args ...string) ([]byte, error) {
 	switch args[0] {
@@ -37,15 +48,25 @@ func (f *fakeDocker) run(ctx context.Context, args ...string) ([]byte, error) {
 		}
 		return nil, nil
 	case "inspect":
-		return []byte(f.state + "\n"), nil
+		return []byte(f.state + " " + containerStart.UTC().Format(time.RFC3339Nano) + "\n"), nil
 	case "cp":
-		if f.report == "" {
+		files := f.files
+		if f.report != "" {
+			files = []file{{name: "report.txt", content: f.report}}
+		}
+		if files == nil {
 			return nil, errors.New("no such file")
 		}
 		var buf bytes.Buffer
 		w := tar.NewWriter(&buf)
-		w.WriteHeader(&tar.Header{Name: "report.xml", Typeflag: tar.TypeReg, Size: int64(len(f.report))})
-		w.Write([]byte(f.report))
+		for _, file := range files {
+			header := tar.Header{Name: file.name, Size: int64(len(file.content)), ModTime: containerStart.Add(-file.age)}
+			if strings.HasSuffix(file.name, "/") {
+				header.Typeflag = tar.TypeDir
+			}
+			w.WriteHeader(&header)
+			w.Write([]byte(file.content))
+		}
 		w.Close()
 		return buf.Bytes(), nil
 	case "rm":
@@ -143,5 +164,41 @@ func TestContainersExpireAfterTheTimeLimit(t *testing.T) {
 	}
 	if left := time.Until(time.Unix(expires, 0)); left <= limit {
 		t.Errorf("container expires in %s, before its run has to end", left)
+	}
+}
+
+func TestReportFolder(t *testing.T) {
+	const other = `<testsuite><testcase name="b"/></testsuite>`
+	folder := file{name: "test/"}
+	for _, c := range []struct {
+		name    string
+		exit    int
+		files   []file
+		outcome Outcome
+		want    []junit.Case
+	}{
+		{"one report per class", 1, []file{folder, {name: "test/TEST-A.xml", content: failing}, {name: "test/TEST-B.xml", content: other}},
+			Completed, []junit.Case{{Name: "a", Status: junit.Failed}, {Name: "b", Status: junit.Passed}}},
+		{"a failure is kept if two reports list the same test", 1, []file{folder, {name: "test/1.xml", content: failing}, {name: "test/2.xml", content: passing}},
+			Completed, []junit.Case{{Name: "a", Status: junit.Failed}}},
+		{"other files and empty suites are ignored", 0, []file{folder, {name: "test/binary/"}, {name: "test/binary/results.bin", content: "?"},
+			{name: "test/none.xml", content: "<testsuite/>"}, {name: "test/B.xml", content: other}},
+			Completed, []junit.Case{{Name: "b", Status: junit.Passed}}},
+		{"one damaged report spoils the run", 0, []file{folder, {name: "test/A.xml", content: "<testsuite>"}, {name: "test/B.xml", content: other}}, NoResult, nil},
+		{"one old report spoils the run", 0, []file{folder, {name: "test/A.xml", content: passing}, {name: "test/B.xml", content: other, age: time.Hour}}, NoResult, nil},
+		{"a single old report", 0, []file{{name: "report.xml", content: passing, age: time.Hour}}, NoResult, nil},
+		{"empty folder", 0, []file{folder}, NoResult, nil},
+		{"only empty suites", 0, []file{folder, {name: "test/A.xml", content: "<testsuite/>"}}, NoResult, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			docker := fakeDocker{state: fmt.Sprintf("exited false %d", c.exit), files: c.files}
+			got, err := Run(t.Context(), docker.run, Config{Timeout: time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Outcome != c.outcome || !slices.Equal(got.Cases, c.want) {
+				t.Errorf("got %q %v (%s), want %q %v", got.Outcome, got.Cases, got.Detail, c.outcome, c.want)
+			}
+		})
 	}
 }

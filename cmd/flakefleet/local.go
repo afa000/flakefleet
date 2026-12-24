@@ -21,7 +21,7 @@ func runLocal(ctx context.Context, docker runner.Docker, args []string, stdout, 
 	flags.SetOutput(stderr)
 	image := flags.String("image", "", "Docker image that contains the test suite (required)")
 	runs := flags.Int("runs", 100, "how many times to run the suite")
-	report := flags.String("report", "/tmp/report.xml", "path of the JUnit XML report inside the container")
+	report := flags.String("report", "/tmp/report.xml", "JUnit XML report inside the container, or a folder of reports")
 	timeout := flags.Duration("timeout", 10*time.Minute, "time limit for one run")
 	flags.Usage = func() {
 		fmt.Fprintln(stderr, "usage: flakefleet run -image IMAGE [options] [-- COMMAND...]")

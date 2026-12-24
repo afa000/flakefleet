@@ -37,8 +37,10 @@ type testCase struct {
 	Skipped *struct{} `xml:"skipped"`
 }
 
-// Parse returns one Case per distinct test name. If a report lists a name more
-// than once, a failure wins over a pass, and a pass wins over a skip.
+// ErrNoTests means that a report is fine but lists no tests.
+var ErrNoTests = errors.New("JUnit report contains no tests")
+
+// Parse returns one Case per distinct test name in a report.
 func Parse(r io.Reader) ([]Case, error) {
 	var root suite
 	if err := xml.NewDecoder(r).Decode(&root); err != nil {
@@ -49,18 +51,10 @@ func Parse(r io.Reader) ([]Case, error) {
 	}
 
 	var cases []Case
-	index := map[string]int{}
 	var walk func(suite)
 	walk = func(s suite) {
 		for _, tc := range s.Cases {
-			c := Case{Name: tc.fullName(), Status: tc.status()}
-			i, seen := index[c.Name]
-			if !seen {
-				index[c.Name] = len(cases)
-				cases = append(cases, c)
-			} else if rank(c.Status) > rank(cases[i].Status) {
-				cases[i].Status = c.Status
-			}
+			cases = append(cases, Case{Name: tc.fullName(), Status: tc.status()})
 		}
 		for _, child := range s.Suites {
 			walk(child)
@@ -69,9 +63,26 @@ func Parse(r io.Reader) ([]Case, error) {
 	walk(root)
 
 	if len(cases) == 0 {
-		return nil, errors.New("JUnit report contains no tests")
+		return nil, ErrNoTests
 	}
-	return cases, nil
+	return Merge(cases), nil
+}
+
+// Merge returns one Case per distinct test name. If a name is listed more than
+// once, a failure wins over a pass, and a pass wins over a skip.
+func Merge(cases []Case) []Case {
+	var merged []Case
+	index := map[string]int{}
+	for _, c := range cases {
+		i, seen := index[c.Name]
+		if !seen {
+			index[c.Name] = len(merged)
+			merged = append(merged, c)
+		} else if rank(c.Status) > rank(merged[i].Status) {
+			merged[i].Status = c.Status
+		}
+	}
+	return merged
 }
 
 func (tc testCase) fullName() string {

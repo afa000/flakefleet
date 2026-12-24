@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 // dockerWithReports returns a fake Docker whose nth container writes the nth
@@ -19,14 +20,14 @@ func dockerWithReports(reports ...string) func(context.Context, ...string) ([]by
 		case "create":
 			n++
 		case "inspect":
-			return []byte("exited false 0"), nil
+			return []byte("exited false 0 2026-01-01T00:00:00Z"), nil
 		case "cp":
 			if reports[n] == "" {
 				return nil, errors.New("no such file")
 			}
 			var buf bytes.Buffer
 			w := tar.NewWriter(&buf)
-			w.WriteHeader(&tar.Header{Name: "report.xml", Typeflag: tar.TypeReg, Size: int64(len(reports[n]))})
+			w.WriteHeader(&tar.Header{Name: "report.xml", Typeflag: tar.TypeReg, Size: int64(len(reports[n])), ModTime: time.Now()})
 			w.Write([]byte(reports[n]))
 			w.Close()
 			return buf.Bytes(), nil

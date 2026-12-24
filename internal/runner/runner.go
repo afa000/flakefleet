@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ type Result struct {
 type Config struct {
 	Image   string
 	Command []string // empty uses the image's default command
-	Report  string   // path of the JUnit XML report inside the container
+	Report  string   // JUnit XML report inside the container, or a folder of them
 	Timeout time.Duration
 }
 
@@ -114,15 +115,20 @@ func run(ctx context.Context, docker Docker, cfg Config) Result {
 		return Result{Outcome: TimedOut, Detail: fmt.Sprintf("still running after %s", cfg.Timeout)}
 	}
 
-	out, err = docker(ctx, "inspect", "--format", "{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}", id)
+	out, err = docker(ctx, "inspect", "--format", "{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}} {{.State.StartedAt}}", id)
 	if err != nil {
 		return systemError(err)
 	}
 	var status string
 	var outOfMemory bool
 	var exitCode int
-	if _, err := fmt.Sscan(string(out), &status, &outOfMemory, &exitCode); err != nil {
+	var startedAt string
+	if _, err := fmt.Sscan(string(out), &status, &outOfMemory, &exitCode, &startedAt); err != nil {
 		return systemError(fmt.Errorf("read container state %q: %w", out, err))
+	}
+	started, err := time.Parse(time.RFC3339Nano, startedAt)
+	if err != nil {
+		return systemError(fmt.Errorf("read container start time: %w", err))
 	}
 	if status != "exited" {
 		return systemError(fmt.Errorf("container is %q instead of exited: %w", status, startErr))
@@ -135,7 +141,7 @@ func run(ctx context.Context, docker Docker, cfg Config) Result {
 	if err != nil {
 		return noResult(fmt.Errorf("no report (suite exit code %d): %w", exitCode, err))
 	}
-	cases, err := readReport(archive)
+	cases, err := readReports(archive, started)
 	if err != nil {
 		return noResult(fmt.Errorf("suite exit code %d: %w", exitCode, err))
 	}
@@ -173,17 +179,47 @@ func RemoveExpired(ctx context.Context, docker Docker) (removed int, err error) 
 	return removed, errors.Join(problems...)
 }
 
-// readReport reads the single file in the tar archive that "docker cp" writes.
-func readReport(archive []byte) ([]junit.Case, error) {
+// readReports reads the tar archive that "docker cp" writes. It holds either one
+// report or a folder, because Gradle and Maven write one report per test class.
+// In a folder, every .xml file must be a readable report: skipping a damaged one
+// could hide a failure.
+//
+// A report from before the run started must have come with the image. Build tools
+// such as Gradle skip tests that already ran and leave their old reports in place,
+// which would look like a perfect run every time.
+func readReports(archive []byte, started time.Time) ([]junit.Case, error) {
+	var all []junit.Case
+	found := false
 	r := tar.NewReader(bytes.NewReader(archive))
-	header, err := r.Next()
-	if err != nil {
-		return nil, fmt.Errorf("read report archive: %w", err)
+	for first := true; ; first = false {
+		file, err := r.Next()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, fmt.Errorf("read report archive: %w", err)
+		}
+		// The first entry is what -report names, so a file there may have any name.
+		if file.Typeflag != tar.TypeReg || !first && !strings.HasSuffix(file.Name, ".xml") {
+			continue
+		}
+		found = true
+		// The archive may hold whole seconds only, so compare whole seconds.
+		if file.ModTime.Before(started.Truncate(time.Second)) {
+			return nil, fmt.Errorf("%s is older than this run: the tests did not run again, or the report came with the image", file.Name)
+		}
+		cases, err := junit.Parse(r)
+		if err != nil && !errors.Is(err, junit.ErrNoTests) {
+			return nil, fmt.Errorf("%s: %w", file.Name, err)
+		}
+		all = append(all, cases...)
 	}
-	if header.Typeflag != tar.TypeReg {
-		return nil, fmt.Errorf("report %q is not a regular file", header.Name)
+	if !found {
+		return nil, errors.New("there is no report file at that path")
 	}
-	return junit.Parse(r)
+	if len(all) == 0 {
+		return nil, junit.ErrNoTests
+	}
+	return junit.Merge(all), nil
 }
 
 func anyFailed(cases []junit.Case) bool {
